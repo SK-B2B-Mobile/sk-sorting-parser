@@ -194,14 +194,28 @@ def _merge_fine_rows_to_items(fine_rows):
     #   머리글을 못 찾으면 예전 위치 그대로(예전 PDF는 동작 변화 없음). flush 타이밍 로직은 그대로.
     col = {'sku': 0, 'name': 1, 'bc': 2, 'req': 4, 'rack': 5}
     found = {}
+    # ★ 2026-12-15 신규 — 'Exp. Date' 열이 추가된 PDF(예: 12/15 Candy Doll IN00503634)는 열 폭이 바뀌어
+    #   머리글 'Rack code' 가 'Rack' + 'code' 두 칸으로, 랙 값도 'BP' + '-F-05' 처럼 두 칸으로 쪼개짐
+    #   → 'Rack code' 를 못 찾아 예전 고정 위치로 읽다가 상품 0줄. 이때만: 'Rack' 칸을 랙 시작 열로 쓰고,
+    #   랙 값은 그 열부터 'Exp.' 열 전까지(없으면 끝까지) 이어 붙여 읽음. 'Rack code' 가 한 칸인 PDF는 예전과 100% 같음.
+    rack_split = None
+    exp_col = None
     for row in fine_rows[:8]:
         for i, c in enumerate(row or []):
             t = (c or '').strip()
+            if t == 'Rack' and rack_split is None and i + 1 < len(row) and (row[i + 1] or '').strip() == 'code':
+                rack_split = i
+            if t == 'Exp.' and exp_col is None:
+                exp_col = i
             if t == 'SKU' and 'sku' not in found: found['sku'] = i
             elif t == 'Product name' and 'name' not in found: found['name'] = i
             elif (t in ('UPC', 'bar code') or (t.startswith('UP') and len(t) <= 3)) and 'bc' not in found: found['bc'] = i  # 머리글도 'UP' + 'C' 로 쪼개질 때가 있음
             elif t == 'Request' and 'req' not in found: found['req'] = i
             elif t == 'Rack code' and 'rack' not in found: found['rack'] = i
+    rack_join = False
+    if 'rack' not in found and rack_split is not None and len(found) == 4:
+        found['rack'] = rack_split
+        rack_join = True
     new_layout = len(found) == 5
     if new_layout:
         col = found
@@ -258,6 +272,9 @@ def _merge_fine_rows_to_items(fine_rows):
             extra = ''.join(cells[col['bc'] + 1:col['req']])
             if extra and re.fullmatch(r'[0-9A-Za-z]+', extra) and FULL_BC.match(c_bc + extra):
                 c_bc = c_bc + extra
+        if rack_join:
+            _end = exp_col if (exp_col is not None and exp_col > col['rack']) else len(cells)
+            c_rack = ''.join(cells[col['rack']:_end])
         if c_sku and barcode_found[0]:
             # 드물게 구분용 빈 줄 없이 바로 다음 상품 SKU 줄이 이어지는 경우 대비
             flush()
