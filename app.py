@@ -291,6 +291,57 @@ def _merge_fine_rows_to_items(fine_rows):
     return results
 
 
+def _parse_exp_layout_page(page):
+    """★ 2026-12-15 신규 — 'Exp. Date'(유통기한) 열이 있는 새 양식 전용.
+    이 양식은 상품마다 칸 테두리(사각형)가 있어, 선 기준 표 읽기(find_tables 기본값)로 읽으면 상품 1개가 1줄로 정확히 나옴
+    (SKU 가 4줄로 줄바꿈돼도 'SKBOXS|0-|beautyba|gMD' 처럼 한 칸). 랙 값은 Request 칸 아래쪽과 다음 칸으로 쪼개져 있어 이어 붙임.
+    머리글에 SKU 와 Exp. 가 모두 있는 표에서만 동작. 한 줄이라도 못 읽으면 None → 예전 방식으로 읽음(조용한 누락 방지)."""
+    try:
+        tables = page.find_tables()
+    except Exception:
+        return None
+    for tbl in tables:
+        rows = tbl.extract() or []
+        hi = None
+        for k, row in enumerate(rows[:3]):
+            cells = [(c or '') for c in row]
+            if cells and cells[0].strip() == 'SKU' and any('Exp.' in c for c in cells):
+                hi = k
+                break
+        if hi is None:
+            continue
+        hdr = [(c or '') for c in rows[hi]]
+        c_req = next((i for i, c in enumerate(hdr) if 'Request' in c.split('\n')), None)
+        c_exp = next((i for i, c in enumerate(hdr) if 'Exp.' in c), None)
+        c_bc = next((i for i, c in enumerate(hdr) if c.strip() in ('UPC', 'bar code')), None)
+        c_name = next((i for i, c in enumerate(hdr) if c.strip() == 'Product name'), None)
+        if None in (c_req, c_exp, c_bc, c_name) or not (c_bc < c_req < c_exp):
+            return None
+        out = []
+        for row in rows[hi + 1:]:
+            cells = [(c or '') for c in row]
+            if len(cells) <= c_exp:
+                continue
+            first = cells[0].strip()
+            if not any(c.strip() for c in cells):
+                continue
+            if first.upper().startswith('TOTAL'):
+                continue
+            sku = clean_sku(''.join(x.strip() for x in cells[0].split('\n')))
+            name = clean_text(' '.join(x.strip() for x in cells[c_name].split('\n')))
+            bcm = BARCODE_RE.search(''.join(x.strip() for x in cells[c_bc].split('\n')))
+            rlines = [x.strip() for x in cells[c_req].split('\n') if x.strip()]
+            req = next((int(x.replace(',', '')) for x in rlines if INTEGER_RE.match(x)), None)
+            rest = [x for x in rlines if not INTEGER_RE.match(x)]
+            rack_txt = ''.join(rest) + ''.join(''.join(x.strip() for x in cells[j].split('\n')) for j in range(c_req + 1, c_exp))
+            rkm = RACK_RE.search(rack_txt)
+            if not (sku and bcm and rkm and req is not None):
+                return None
+            out.append({'sku': sku, 'name': name, 'barcode': bcm.group(1), 'req_qty': req, 'rack': rkm.group(1)})
+        return out
+    return None
+
+
 def parse_pdf_bytes(pdf_bytes):
     # ↑ 2026-07-13 수정: 기존엔 (barcode, rack, req_qty, sku) 값이 완전히
     #   같은 두 줄을 무조건 "중복 추출 오류"로 보고 하나를 버렸음.
@@ -312,6 +363,14 @@ def parse_pdf_bytes(pdf_bytes):
             all_text.append(page_text)
 
             seen_bboxes = set()
+            _exp_items = _parse_exp_layout_page(page)  # ★ 2026-12-15 — 유통기한 열 양식이면 이 결과를 씀(아니면 None → 예전과 같음)
+            if _exp_items:
+                items.extend(_exp_items)
+                try:
+                    page.close()
+                except Exception:
+                    pass
+                continue
             found_tables = page.find_tables(table_settings=table_settings)
             found_any = False
             for tbl in found_tables:
