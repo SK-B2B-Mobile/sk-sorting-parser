@@ -61,6 +61,21 @@ def extract_barcode(cell):
     return m.group(1) if m else None
 
 
+# ★ 2026-12-18 신규(현장: IN00505069 단독 오더 263개 → 262개) — 세트 상품처럼 바코드 칸에 숫자 대신 'SET' 같은 글자만 찍힌 줄.
+#   예전엔 바코드로 인정하지 않아 (1) 유통기한 양식은 그 쪽 전체를 예전 방식으로 다시 읽고 (2) 예전 방식은 이 줄을 다음 상품 줄과
+#   한 상품으로 합쳐 버렸음(SKU 'US_MTLG03-SETMECUS13-BS', 랙은 SET 것) → SET 1개가 사라지고 다음 상품의 SKU·랙도 틀림.
+#   이제 바코드 칸이 정확히 아래 글자 중 하나면 '바코드 없는 상품'으로 인정하고, 바코드 자리에는 그 상품의 SKU 를 넣음
+#   (작업자는 화면의 '바코드 수동 입력'에 SKU 를 입력해 검수). SKU 는 상품마다 달라서 다른 상품과 섞이지 않음.
+#   이 글자가 없는 PDF 는 결과가 예전과 100% 같음.
+NO_BARCODE_WORDS = {'SET', 'NONE', 'N/A', 'NOBARCODE', 'NO BARCODE'}
+
+
+def is_no_barcode_word(cell):
+    if not cell:
+        return False
+    return ' '.join(cell.split()).upper() in NO_BARCODE_WORDS
+
+
 def extract_rack(cell):
     if not cell:
         return None
@@ -182,7 +197,7 @@ def _merge_fine_rows_to_items(fine_rows):
         'Request', 'Rack code', "Stock Q'ty", "(pick Q'ty)"
     }
     buf = {k: [] for k in ('sku', 'name', 'c2', 'c4', 'c5')}
-    barcode_found = [False]  # 진짜 바코드 정규식에 매칭된 시점부터 True
+    barcode_found = [False]  # 진짜 바코드 정규식에 매칭된 시점부터 True (★ 2026-12-18 — 'SET' 등 바코드 없는 상품 표시도 포함)
     results = []
 
     # ★ 2026-11-05 신규(CMS 이전 대응) — 새 CMS(wms.siliconii.com)의 피킹 리스트 PDF는 표 열 위치가 바뀜:
@@ -233,6 +248,8 @@ def _merge_fine_rows_to_items(fine_rows):
                          if INTEGER_RE.match(c.strip())), None)
         sku = clean_sku(''.join(buf['sku']))
         name = clean_text(' '.join(buf['name']))
+        if not barcode and sku and any(is_no_barcode_word(c) for c in buf['c2']):
+            barcode = sku  # ★ 2026-12-18 — 바코드 없는 상품: SKU 를 바코드 자리에(수동 입력으로 검수)
         if barcode and rack and req_qty is not None and sku:
             results.append({'sku': sku, 'name': name, 'barcode': barcode,
                              'req_qty': req_qty, 'rack': rack})
@@ -284,6 +301,10 @@ def _merge_fine_rows_to_items(fine_rows):
             buf['c2'].append(c_bc)
             if BARCODE_RE.search(c_bc):
                 barcode_found[0] = True
+            elif is_no_barcode_word(c_bc) and buf['sku'] and (buf['c4'] or c_req):
+                # ★ 2026-12-18 — 'SET' 등은 그 상품의 SKU 와 수량이 이미 나온 뒤일 때만 상품 경계로 인정
+                #   (상품명 조각이 우연히 바코드 칸에 떨어져도 상품을 반쪽으로 끊지 않게 — 검토 반영)
+                barcode_found[0] = True
         if c_req: buf['c4'].append(c_req)
         if c_rack: buf['c5'].append(c_rack)
     if any(buf.values()):
@@ -329,15 +350,17 @@ def _parse_exp_layout_page(page):
                 continue
             sku = clean_sku(''.join(x.strip() for x in cells[0].split('\n')))
             name = clean_text(' '.join(x.strip() for x in cells[c_name].split('\n')))
-            bcm = BARCODE_RE.search(''.join(x.strip() for x in cells[c_bc].split('\n')))
+            _bc_txt = ''.join(x.strip() for x in cells[c_bc].split('\n'))
+            bcm = BARCODE_RE.search(_bc_txt)
+            _nobc = (not bcm) and is_no_barcode_word(cells[c_bc])  # ★ 2026-12-18 — 'SET' 등 바코드 없는 상품
             rlines = [x.strip() for x in cells[c_req].split('\n') if x.strip()]
             req = next((int(x.replace(',', '')) for x in rlines if INTEGER_RE.match(x)), None)
             rest = [x for x in rlines if not INTEGER_RE.match(x)]
             rack_txt = ''.join(rest) + ''.join(''.join(x.strip() for x in cells[j].split('\n')) for j in range(c_req + 1, c_exp))
             rkm = RACK_RE.search(rack_txt)
-            if not (sku and bcm and rkm and req is not None):
+            if not (sku and (bcm or _nobc) and rkm and req is not None):
                 return None
-            out.append({'sku': sku, 'name': name, 'barcode': bcm.group(1), 'req_qty': req, 'rack': rkm.group(1)})
+            out.append({'sku': sku, 'name': name, 'barcode': bcm.group(1) if bcm else sku, 'req_qty': req, 'rack': rkm.group(1)})
         return out
     return None
 
@@ -419,6 +442,15 @@ def parse_pdf_bytes(pdf_bytes):
                 except Exception:
                     pass
     meta = parse_metadata('\n'.join(all_text))
+    # ★ 2026-12-18 신규 — PDF 마지막의 'TOTAL 263 263 ...'(Invc 합계 · Request 합계)와 읽은 수량 합계를 함께 돌려줌(확인용, 화면은 아직 안 씀).
+    try:
+        _tm = re.findall(r'^\s*TOTAL\s+([\d,]+)\s+([\d,]+)', '\n'.join(all_text), re.M)
+        # 합계 줄이 정확히 1개이고 읽은 상품이 있을 때만(여러 개면 어느 것이 전체인지 모르므로 비교 안 함)
+        meta['pdf_total_req'] = int(_tm[0][1].replace(',', '')) if (len(_tm) == 1 and items) else None
+    except Exception:
+        meta['pdf_total_req'] = None
+    meta['parsed_total_req'] = sum(int(x.get('req_qty') or 0) for x in items)
+    meta['total_mismatch'] = bool(meta['pdf_total_req'] is not None and meta['pdf_total_req'] != meta['parsed_total_req'])
     return {'items': items, 'meta': meta}
 
 
