@@ -338,9 +338,21 @@ def _parse_exp_layout_page(page):
         c_name = next((i for i, c in enumerate(hdr) if c.strip() == 'Product name'), None)
         if None in (c_req, c_exp, c_bc, c_name) or not (c_bc < c_req < c_exp):
             return None
-        out = []
+        # ★ 2026-12-22 — 바코드가 길어(예: 880SG00002045) 상품 칸이 여러 줄로 나뉘는 PDF(IN00506001 무료샘플):
+        #   SKU 칸이 None 인 줄은 바로 위 상품의 이어지는 줄 → 위 줄에 칸별로 이어 붙임.
+        #   (예전엔 이런 줄이 있으면 이 함수 전체가 None → 예전 방식으로도 못 읽어 0줄. 정상 PDF는 이런 줄이 없어 결과 동일)
+        merged = []
         for row in rows[hi + 1:]:
-            cells = [(c or '') for c in row]
+            if row and row[0] is None and merged:
+                prev = merged[-1]
+                for j, c in enumerate(row):
+                    if j < len(prev) and c and c.strip():
+                        prev[j] = (prev[j] + '\n' + c) if prev[j] else c
+                continue
+            merged.append([(c or '') for c in row])
+        c_invc = next((i for i, c in enumerate(hdr) if 'Invc' in c.split('\n')), None)
+        out = []
+        for cells in merged:
             if len(cells) <= c_exp:
                 continue
             first = cells[0].strip()
@@ -352,6 +364,13 @@ def _parse_exp_layout_page(page):
             name = clean_text(' '.join(x.strip() for x in cells[c_name].split('\n')))
             _bc_txt = ''.join(x.strip() for x in cells[c_bc].split('\n'))
             bcm = BARCODE_RE.search(_bc_txt)
+            if not bcm and _bc_txt and c_invc is not None and c_bc < c_invc < c_req:
+                # ★ 2026-12-22 — 긴 바코드 뒷부분이 옆 Invc 칸으로 넘침('880SG0000' + '2045'). Invc 칸 첫 줄(수량) 뒤 조각을 이어 붙여
+                #   완전한 바코드 모양일 때만 인정(바코드를 이미 읽은 상품은 그대로)
+                for _x in [x.strip() for x in cells[c_invc].split('\n') if x.strip()][1:]:
+                    if re.fullmatch(r'[0-9A-Za-z]+', _x) and re.fullmatch(r'\d{12,14}|X\w{9,10}|\d{2,4}[A-Z]{1,3}\d{6,12}', _bc_txt + _x):
+                        bcm = BARCODE_RE.search(_bc_txt + _x)
+                        break
             _nobc = (not bcm) and is_no_barcode_word(cells[c_bc])  # ★ 2026-12-18 — 'SET' 등 바코드 없는 상품
             rlines = [x.strip() for x in cells[c_req].split('\n') if x.strip()]
             req = next((int(x.replace(',', '')) for x in rlines if INTEGER_RE.match(x)), None)
